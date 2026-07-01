@@ -11,6 +11,7 @@ pub mod error;
 pub mod fiemap;
 pub mod logbuf;
 pub mod query;
+pub mod runtime;
 pub mod schema;
 pub mod schema_diff;
 pub mod snapshot;

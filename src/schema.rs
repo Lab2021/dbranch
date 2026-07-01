@@ -12,12 +12,12 @@ use std::collections::BTreeMap;
 use std::process::Stdio;
 
 use serde::{Deserialize, Serialize};
-use tokio::process::Command;
 use tracing::debug;
 
 use crate::config::Config;
 use crate::database_operator::{DatabaseOperator, PostgresOperator};
 use crate::error::AppError;
+use crate::runtime::Runtime;
 
 const UNIT_SEPARATOR: char = '\x1f';
 
@@ -244,7 +244,8 @@ async fn run_psql(container: &str, cfg: &Config, sql: &str) -> Result<String, Ap
     let user = &cfg.postgres_config.user;
     let sep_arg = format!("{}", UNIT_SEPARATOR);
 
-    let out = Command::new("docker")
+    let out = Runtime::resolve()
+        .command()
         .args([
             "exec",
             container,

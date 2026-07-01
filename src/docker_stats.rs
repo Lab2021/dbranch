@@ -1,15 +1,20 @@
-//! Live container resource stats via `docker stats --no-stream`.
+//! Live container resource stats via the runtime's `stats --no-stream`.
 //!
 //! Shared by the web route `GET /api/projects/:p/resources` and the CLI
 //! command `dbranch resources`. Docker mixes prefix conventions: memory uses
 //! binary units (KiB/MiB), network and block I/O use decimal (kB/MB). The
-//! parsers below handle both.
+//! parsers below handle both. Apple's `container stats` JSON schema differs
+//! and is parsed best-effort (see `parse_container_stats`).
+
+use std::collections::HashMap;
+use std::time::{Duration, Instant};
 
 use serde::{Deserialize, Serialize};
 use tracing::debug;
 
 use crate::config::Config;
 use crate::database_operator::{DatabaseOperator, PostgresOperator};
+use crate::runtime::Runtime;
 
 #[derive(Debug, Clone, Serialize)]
 pub struct BranchResources {
@@ -62,16 +67,29 @@ pub async fn collect_resources(cfg: &Config) -> Vec<BranchResources> {
         return Vec::new();
     }
 
-    let mut args: Vec<String> = vec![
-        "stats".into(),
-        "--no-stream".into(),
-        "--format".into(),
-        "{{json .}}".into(),
-    ];
-    args.extend(running.iter().map(|(_, c)| c.clone()));
+    let runtime = Runtime::resolve();
+    let names: Vec<String> = running.iter().map(|(_, c)| c.clone()).collect();
 
-    let out = match tokio::process::Command::new("docker")
-        .args(&args)
+    let mut by_container = match runtime {
+        Runtime::Docker => docker_stats(&runtime, &names).await,
+        Runtime::Container => container_stats(&runtime, &names).await,
+    };
+
+    let mut result = Vec::with_capacity(running.len());
+    for (branch, container) in running {
+        if let Some(mut r) = by_container.remove(&container) {
+            r.branch = branch;
+            result.push(r);
+        }
+    }
+    result
+}
+
+/// Runs `docker stats --no-stream --format '{{json .}}'` once and parses it.
+async fn docker_stats(runtime: &Runtime, names: &[String]) -> HashMap<String, BranchResources> {
+    let out = match runtime
+        .command()
+        .args(runtime.stats_args(names))
         .output()
         .await
     {
@@ -82,17 +100,20 @@ pub async fn collect_resources(cfg: &Config) -> Vec<BranchResources> {
                 o.status,
                 String::from_utf8_lossy(&o.stderr).trim()
             );
-            return Vec::new();
+            return HashMap::new();
         }
         Err(e) => {
             debug!("docker stats spawn failed: {}", e);
-            return Vec::new();
+            return HashMap::new();
         }
     };
+    parse_docker_stats(&String::from_utf8_lossy(&out.stdout))
+}
 
-    let stdout = String::from_utf8_lossy(&out.stdout);
-    let mut by_container: std::collections::HashMap<String, BranchResources> =
-        std::collections::HashMap::new();
+/// Parses `docker stats --no-stream --format '{{json .}}'`: one JSON object
+/// per line. Keyed by container name.
+fn parse_docker_stats(stdout: &str) -> HashMap<String, BranchResources> {
+    let mut by_container = HashMap::new();
     for line in stdout.lines().filter(|l| !l.is_empty()) {
         let parsed: DockerStatsLine = match serde_json::from_str(line) {
             Ok(v) => v,
@@ -118,15 +139,121 @@ pub async fn collect_resources(cfg: &Config) -> Vec<BranchResources> {
             },
         );
     }
+    by_container
+}
 
-    let mut result = Vec::with_capacity(running.len());
-    for (branch, container) in running {
-        if let Some(mut r) = by_container.remove(&container) {
-            r.branch = branch;
-            result.push(r);
-        }
+/// One row of `container stats --no-stream --format json` (verified against
+/// `container` 1.0.0). Unlike `docker stats`, all metrics are raw numbers and
+/// CPU is a *cumulative* microsecond counter — there is no instantaneous
+/// percentage, so we derive it from two snapshots (see [`container_stats`]).
+#[derive(Deserialize, Clone)]
+struct ContainerStatsLine {
+    id: String,
+    #[serde(rename = "cpuUsageUsec", default)]
+    cpu_usage_usec: u64,
+    #[serde(rename = "memoryUsageBytes", default)]
+    memory_usage_bytes: u64,
+    #[serde(rename = "memoryLimitBytes", default)]
+    memory_limit_bytes: u64,
+    #[serde(rename = "networkRxBytes", default)]
+    network_rx_bytes: u64,
+    #[serde(rename = "networkTxBytes", default)]
+    network_tx_bytes: u64,
+    #[serde(rename = "blockReadBytes", default)]
+    block_read_bytes: u64,
+    #[serde(rename = "blockWriteBytes", default)]
+    block_write_bytes: u64,
+    #[serde(rename = "numProcesses", default)]
+    num_processes: u32,
+}
+
+/// Collects `container stats` for the named containers. Apple's CLI reports a
+/// cumulative `cpuUsageUsec` rather than a live percentage, so we take two
+/// snapshots a short interval apart and compute CPU% from the delta. Memory,
+/// network and block I/O come straight from the second snapshot.
+async fn container_stats(runtime: &Runtime, names: &[String]) -> HashMap<String, BranchResources> {
+    let first = match container_stats_snapshot(runtime, names).await {
+        Some(v) => v,
+        None => return HashMap::new(),
+    };
+    let t0 = Instant::now();
+    let prev_cpu: HashMap<String, u64> = first
+        .iter()
+        .map(|l| (l.id.clone(), l.cpu_usage_usec))
+        .collect();
+
+    tokio::time::sleep(Duration::from_millis(300)).await;
+
+    // If the second read fails, fall back to the first snapshot with CPU 0.
+    let (second, elapsed_us) = match container_stats_snapshot(runtime, names).await {
+        Some(v) => (v, t0.elapsed().as_micros() as f64),
+        None => (first, 0.0),
+    };
+
+    let mut by_container = HashMap::new();
+    for line in second {
+        let cpu_pct = match prev_cpu.get(&line.id) {
+            Some(&prev) if elapsed_us > 0.0 => {
+                let delta = line.cpu_usage_usec.saturating_sub(prev) as f64;
+                // % of one core; can exceed 100 on multi-core workloads, same
+                // convention docker uses.
+                (delta / elapsed_us) * 100.0
+            }
+            _ => 0.0,
+        };
+        let mem_pct = if line.memory_limit_bytes > 0 {
+            (line.memory_usage_bytes as f64 / line.memory_limit_bytes as f64) * 100.0
+        } else {
+            0.0
+        };
+        by_container.insert(
+            line.id.clone(),
+            BranchResources {
+                branch: String::new(),
+                container: line.id,
+                cpu_pct,
+                mem_used_bytes: line.memory_usage_bytes,
+                mem_limit_bytes: line.memory_limit_bytes,
+                mem_pct,
+                net_rx_bytes: line.network_rx_bytes,
+                net_tx_bytes: line.network_tx_bytes,
+                block_read_bytes: line.block_read_bytes,
+                block_write_bytes: line.block_write_bytes,
+                pids: line.num_processes,
+            },
+        );
     }
-    result
+    by_container
+}
+
+/// Runs `container stats --no-stream --format json` once, parsing the JSON
+/// array. Returns `None` on spawn/exit failure so the caller can bail.
+async fn container_stats_snapshot(
+    runtime: &Runtime,
+    names: &[String],
+) -> Option<Vec<ContainerStatsLine>> {
+    let out = match runtime
+        .command()
+        .args(runtime.stats_args(names))
+        .output()
+        .await
+    {
+        Ok(o) if o.status.success() => o,
+        Ok(o) => {
+            debug!(
+                "container stats exited {}: {}",
+                o.status,
+                String::from_utf8_lossy(&o.stderr).trim()
+            );
+            return None;
+        }
+        Err(e) => {
+            debug!("container stats spawn failed: {}", e);
+            return None;
+        }
+    };
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    serde_json::from_str::<Vec<ContainerStatsLine>>(stdout.trim()).ok()
 }
 
 /// Parses a byte-size string. Recognises both binary (KiB/MiB/...) and

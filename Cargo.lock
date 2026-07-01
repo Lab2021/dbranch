@@ -374,7 +374,6 @@ dependencies = [
  "axum",
  "chrono",
  "clap",
- "docker-wrapper",
  "futures",
  "mime_guess",
  "nix",
@@ -436,20 +435,6 @@ dependencies = [
  "proc-macro2",
  "quote",
  "syn",
-]
-
-[[package]]
-name = "docker-wrapper"
-version = "0.8.2"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "e3247d5e1eeffc0da5f48260972823ecd2578064e0e69584173ed8724681d61c"
-dependencies = [
- "async-trait",
- "serde",
- "serde_json",
- "thiserror 2.0.16",
- "tokio",
- "tracing",
 ]
 
 [[package]]

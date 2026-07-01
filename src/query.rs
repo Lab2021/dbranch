@@ -19,11 +19,11 @@ use std::time::{Duration, Instant};
 
 use serde::Serialize;
 use tokio::io::AsyncWriteExt;
-use tokio::process::Command;
 
 use crate::config::Config;
 use crate::database_operator::{DatabaseOperator, PostgresOperator};
 use crate::error::AppError;
+use crate::runtime::Runtime;
 
 const UNIT_SEPARATOR: char = '\x1f';
 const QUERY_TIMEOUT: Duration = Duration::from_secs(10);
@@ -143,7 +143,8 @@ pub async fn run(cfg: &Config, branch: &str, sql: &str) -> Result<QueryResponse,
     let sep_arg = format!("{}", UNIT_SEPARATOR);
 
     let start = Instant::now();
-    let mut child = Command::new("docker")
+    let mut child = Runtime::resolve()
+        .command()
         .args([
             "exec",
             "-i",

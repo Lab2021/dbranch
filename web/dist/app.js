@@ -297,9 +297,45 @@ const ProjectsListPage = {
     <a class="btn primary" href="#/projects/new">+ New Project</a>
   `,
   async mount(ctx, root) {
-    root.innerHTML = `<div id="projects-grid" class="projects-grid"><div class="placeholder">Loading…</div></div>`;
+    root.innerHTML = `
+      <div id="machine-settings" class="machine-settings"></div>
+      <div id="projects-grid" class="projects-grid"><div class="placeholder">Loading…</div></div>`;
     this.state = { revealed: new Set(), resources: {} };
+    this.loadSettings(ctx).catch(() => {});
     await this.refresh(ctx);
+  },
+  async loadSettings(ctx) {
+    try {
+      const s = await api("GET", "/settings", undefined, { signal: ctx.signal });
+      this.renderSettings(s);
+    } catch (e) {
+      if (e.name !== "AbortError") console.error("settings load", e);
+    }
+  },
+  renderSettings(s) {
+    const el = $("#machine-settings");
+    if (!el) return;
+    const note = s.env_override
+      ? ` <span class="muted">DBRANCH_RUNTIME override active → using <code>${escapeHtml(s.effective_runtime)}</code></span>`
+      : "";
+    el.innerHTML = `
+      <label class="runtime-field">Container runtime:
+        <select id="runtime-select" ${s.env_override ? "disabled" : ""}>
+          <option value="docker" ${s.runtime === "docker" ? "selected" : ""}>Docker</option>
+          <option value="container" ${s.runtime === "container" ? "selected" : ""}>Apple container</option>
+        </select>
+      </label>${note}`;
+    const sel = $("#runtime-select");
+    sel?.addEventListener("change", async () => {
+      try {
+        const updated = await api("PATCH", "/settings", { runtime: sel.value });
+        showSuccess(
+          `Runtime set to ${updated.runtime}. Stop running branches before switching to avoid orphaned containers.`,
+        );
+      } catch (e) {
+        showError(e.message);
+      }
+    });
   },
   async refresh(ctx) {
     try {
@@ -424,6 +460,66 @@ const ProjectsListPage = {
 // Page: NewProject  (#/projects/new)
 // ─────────────────────────────────────────────────────────────────────────────
 
+/// Common image presets shown in the project creation form. A `<select>`
+/// surfaces them up-front; the special `__custom__` sentinel reveals a free
+/// text input for anything not on the list.
+const IMAGE_PRESETS = [
+  { value: "postgres:17-alpine", label: "postgres:17-alpine — default, smallest" },
+  { value: "postgres:17", label: "postgres:17 — full distribution" },
+  { value: "postgres:16-alpine", label: "postgres:16-alpine" },
+  { value: "postgres:15-alpine", label: "postgres:15-alpine" },
+  { value: "pgvector/pgvector:pg17", label: "pgvector/pgvector:pg17 — vector embeddings" },
+  { value: "pgvector/pgvector:pg16", label: "pgvector/pgvector:pg16" },
+  { value: "timescale/timescaledb:latest-pg17", label: "timescale/timescaledb — time-series" },
+  { value: "postgis/postgis:17-3.5", label: "postgis/postgis:17 — geospatial" },
+  { value: "paradedb/paradedb:latest", label: "paradedb — search + analytics" },
+];
+
+const CUSTOM_IMAGE_SENTINEL = "__custom__";
+
+/// Renders a `<select>` + a hidden custom-input pair. `current` selects the
+/// matching preset when present; otherwise auto-switches to custom and
+/// pre-fills the input. `idPrefix` namespaces the form controls so the
+/// helper can be reused on both NewProject and Settings pages.
+function imageSelectHtml(idPrefix, current) {
+  const known = IMAGE_PRESETS.some((p) => p.value === current);
+  const isCustom = current && !known;
+  const options = IMAGE_PRESETS.map(
+    (p) =>
+      `<option value="${escapeHtml(p.value)}"${p.value === current ? " selected" : ""}>${escapeHtml(p.label)}</option>`
+  ).join("");
+  return `
+    <select id="${idPrefix}-image-select">
+      ${options}
+      <option value="${CUSTOM_IMAGE_SENTINEL}"${isCustom ? " selected" : ""}>Custom…</option>
+    </select>
+    <input id="${idPrefix}-image-custom" type="text" placeholder="repo/name:tag"
+           value="${escapeHtml(isCustom ? current : "")}"
+           class="${isCustom ? "" : "hidden"}" style="margin-top:6px" />`;
+}
+
+/// Wires the select+custom-input pair after they're in the DOM and returns
+/// a `getValue()` closure that the form's submit handler uses to extract
+/// whichever image string is currently selected.
+function wireImageSelect(idPrefix) {
+  const sel = $(`#${idPrefix}-image-select`);
+  const input = $(`#${idPrefix}-image-custom`);
+  sel.onchange = () => {
+    if (sel.value === CUSTOM_IMAGE_SENTINEL) {
+      input.classList.remove("hidden");
+      input.focus();
+    } else {
+      input.classList.add("hidden");
+    }
+  };
+  return () => {
+    if (sel.value === CUSTOM_IMAGE_SENTINEL) {
+      return input.value.trim() || null;
+    }
+    return sel.value || null;
+  };
+}
+
 const NewProjectPage = {
   crumb: () => "New project",
   async mount(ctx, root) {
@@ -440,6 +536,23 @@ const NewProjectPage = {
           <input name="mount_point" value="${escapeHtml(defaults.mount_point || "")}" />
           <div class="hint">Where branch data lives on disk. Point at a BTRFS / XFS / APFS volume for instant branches with shared extents.</div>
         </div>
+        <div class="field">
+          <label>Postgres image</label>
+          ${imageSelectHtml("np", "postgres:17-alpine")}
+          <div class="hint">Pick a preset, or choose <em>Custom…</em> for any image you can <code>docker pull</code>. <code>pgvector/pgvector:pg17</code> for vector embeddings, <code>timescale/...</code> for time-series, <code>postgis/...</code> for geospatial.</div>
+        </div>
+        <div class="field">
+          <label>Extensions (comma-separated)</label>
+          <input name="postgres_extensions" placeholder="vector, pg_trgm" />
+          <div class="hint">Will run <code>CREATE EXTENSION IF NOT EXISTS …</code> on main after boot. Pair with an image that ships the .so files (e.g. <code>vector</code> requires the pgvector image).</div>
+        </div>
+        <div class="field">
+          <label class="check-label">
+            <input type="checkbox" name="optimize_for_branching" checked />
+            <span>Optimize for branching (recommended)</span>
+          </label>
+          <div class="hint">Disables autovacuum, sets <code>synchronous_commit=off</code>, enlarges WAL — branches share extents with main for much longer. Trade-off: branches are NOT crash-safe (host power-loss = data loss). Uncheck for vanilla Postgres durability.</div>
+        </div>
         <div class="field-row">
           <div class="field">
             <label>Postgres user</label>
@@ -455,14 +568,23 @@ const NewProjectPage = {
           <button type="submit" class="btn primary">Create</button>
         </div>
       </form>`;
+    const getImage = wireImageSelect("np");
     $("#new-project-form").onsubmit = async (e) => {
       e.preventDefault();
       const f = new FormData(e.target);
+      const extsRaw = (f.get("postgres_extensions") || "").trim();
+      const exts = extsRaw
+        ? extsRaw.split(",").map((s) => s.trim()).filter(Boolean)
+        : null;
       const body = {
         name: f.get("name"),
         mount_point: f.get("mount_point") || null,
         postgres_user: f.get("postgres_user") || null,
         postgres_password: f.get("postgres_password") || null,
+        postgres_image: getImage(),
+        postgres_extensions: exts,
+        // Checkbox: present in FormData iff checked. Convert to explicit bool.
+        optimize_for_branching: f.get("optimize_for_branching") !== null,
       };
       try {
         const res = await api("POST", "/projects", body, { signal: ctx.signal });
@@ -670,6 +792,7 @@ const ProjectSettingsPage = {
   crumb: () => "Settings",
   async mount(ctx, root) {
     const project = await api("GET", `/projects/${encodeURIComponent(ctx.params.project)}`, undefined, { signal: ctx.signal });
+    const currentExtensions = (project.postgres_extensions || []).join(", ");
     root.innerHTML = `
       <form class="form" id="settings-form">
         <h2>Settings — ${escapeHtml(project.name)}</h2>
@@ -677,6 +800,23 @@ const ProjectSettingsPage = {
           <label>Data directory</label>
           <input name="mount_point" value="${escapeHtml(project.mount_point)}" />
           <div class="hint">Existing branch data is NOT moved automatically — stop branches and copy/re-create them after changing this.</div>
+        </div>
+        <div class="field">
+          <label>Postgres image</label>
+          ${imageSelectHtml("ps", project.postgres_image || "")}
+          <div class="hint">Changing this is only safe if the new image is binary-compatible with the data dir (same major version). Stop and re-create branches if unsure.</div>
+        </div>
+        <div class="field">
+          <label>Extensions (comma-separated)</label>
+          <input name="postgres_extensions" value="${escapeHtml(currentExtensions)}" placeholder="vector, pg_trgm" />
+          <div class="hint">Applied to fresh containers (next <code>init-postgres</code>). Existing branches aren't re-vacuumed.</div>
+        </div>
+        <div class="field">
+          <label class="check-label">
+            <input type="checkbox" name="optimize_for_branching"${project.optimize_for_branching ? " checked" : ""} />
+            <span>Optimize for branching</span>
+          </label>
+          <div class="hint">When on, new containers run with autovacuum off, <code>synchronous_commit=off</code>, larger WAL, etc. — CoW sharing survives much longer at the cost of crash safety. Toggling takes effect at next container start; running containers keep their current flags.</div>
         </div>
         <div class="field-row">
           <div class="field"><label>Postgres user (blank = unchanged)</label><input name="postgres_user" placeholder="(unchanged)" /></div>
@@ -700,6 +840,7 @@ const ProjectSettingsPage = {
         <button type="button" class="btn danger" id="delete-project-btn">🗑 Delete Project</button>
       </div>`;
 
+    const getImage = wireImageSelect("ps");
     $("#settings-form").onsubmit = async (e) => {
       e.preventDefault();
       const f = new FormData(e.target);
@@ -709,6 +850,22 @@ const ProjectSettingsPage = {
       const u = f.get("postgres_user"); if (u) body.postgres_user = u;
       const p = f.get("postgres_password"); if (p) body.postgres_password = p;
       const d = f.get("postgres_database"); if (d) body.postgres_database = d;
+      const img = getImage();
+      if (img && img !== project.postgres_image) body.postgres_image = img;
+      const extsRaw = (f.get("postgres_extensions") || "").trim();
+      const exts = extsRaw
+        ? extsRaw.split(",").map((s) => s.trim()).filter(Boolean)
+        : [];
+      // Only send extensions if changed (string comparison handles the
+      // "trimmed comma-list" representation).
+      if (exts.join(",") !== (project.postgres_extensions || []).join(",")) {
+        body.postgres_extensions = exts;
+      }
+      // Checkbox: FormData gives null if unchecked.
+      const optChecked = f.get("optimize_for_branching") !== null;
+      if (optChecked !== project.optimize_for_branching) {
+        body.optimize_for_branching = optChecked;
+      }
       if (Object.keys(body).length === 0) { showInfo("No changes."); return; }
       try {
         const res = await api("PATCH", `/projects/${encodeURIComponent(project.name)}`, body, { signal: ctx.signal });

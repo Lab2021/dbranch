@@ -1,23 +1,22 @@
-//! pg_dump / pg_restore via `docker exec`.
+//! pg_dump / pg_restore via the runtime's `exec`.
 //!
 //! Streams data between the host filesystem and the container without
 //! buffering the full dump in memory — essential for databases of any size.
 //!
-//! These helpers shell out to the `docker` binary (via [`tokio::process::Command`])
-//! rather than going through `docker-wrapper`'s `ExecCommand` because the
-//! latter collects all of stdout/stderr into a `String` before returning,
-//! which doesn't scale.
+//! These helpers shell out to the runtime binary (via [`tokio::process::Command`])
+//! so stdout/stderr can be streamed rather than collected into a `String`,
+//! which wouldn't scale for large dumps.
 
 use std::path::Path;
 use std::process::Stdio;
 
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, copy};
-use tokio::process::Command;
 use tracing::{debug, info};
 
 use crate::config::Config;
 use crate::database_operator::{DatabaseOperator, PostgresOperator};
 use crate::error::AppError;
+use crate::runtime::Runtime;
 
 /// `pg_dump` output format. Maps to the `-F` flag.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, clap::ValueEnum)]
@@ -139,7 +138,8 @@ where
         branch, db, container, format
     );
 
-    let mut child = Command::new("docker")
+    let mut child = Runtime::resolve()
+        .command()
         .args([
             "exec",
             "-i",
@@ -248,7 +248,8 @@ where
     let mut combined = tokio::io::AsyncReadExt::chain(head, reader);
 
     let mut child = if is_custom_dump {
-        Command::new("docker")
+        Runtime::resolve()
+            .command()
             .args([
                 "exec",
                 "-i",
@@ -269,7 +270,8 @@ where
         // psql replays plain SQL. `-v ON_ERROR_STOP=1` aborts on the first
         // SQL error so we surface a clear message instead of an ambiguous
         // partial import.
-        Command::new("docker")
+        Runtime::resolve()
+            .command()
             .args([
                 "exec",
                 "-i",
@@ -344,7 +346,8 @@ async fn reset_database(container: &str, user: &str, db: &str) -> Result<(), App
     let create_cmd = format!("CREATE DATABASE \"{}\";", db);
 
     for sql in [drop_cmd, create_cmd] {
-        let out = Command::new("docker")
+        let out = Runtime::resolve()
+            .command()
             .args([
                 "exec", container, "psql", "-U", user, "-d", "postgres", "-c", &sql,
             ])

@@ -9,7 +9,7 @@ use axum::{
     extract::{DefaultBodyLimit, Multipart, Path, Query},
     http::{StatusCode, header},
     response::{IntoResponse, Response},
-    routing::{get, patch, post},
+    routing::{get, post},
 };
 use serde::{Deserialize, Serialize};
 use tokio_util::io::ReaderStream;
@@ -21,12 +21,14 @@ use crate::{
     dump::{self, DumpFormat, ImportMode},
     error::AppError,
     fiemap::get_folder_size,
+    runtime::Runtime,
 };
 
 pub fn api_router() -> Router {
     Router::new()
         .route("/status", get(status_overview))
         .route("/defaults", get(defaults))
+        .route("/settings", get(get_settings).patch(update_settings))
         .route("/logs", get(server_logs))
         .route("/projects", get(list_projects).post(create_project))
         .route(
@@ -101,6 +103,13 @@ struct ProjectSummary {
     /// Name of the branch the proxy is currently routing to (mirrors
     /// `active_branch` but defaults to "main" when no explicit active is set).
     proxy_routes_to: String,
+    /// Container image this project's branches run on.
+    postgres_image: String,
+    /// Extensions automatically `CREATE EXTENSION IF NOT EXISTS`'d on main.
+    postgres_extensions: Vec<String>,
+    /// Whether CoW-friendly tuning (autovacuum off, sync_commit off, larger
+    /// WAL window) is applied to every container in this project.
+    optimize_for_branching: bool,
 }
 
 #[derive(Serialize)]
@@ -124,6 +133,18 @@ struct CreateProjectBody {
     postgres_password: Option<String>,
     #[serde(default)]
     postgres_database: Option<String>,
+    /// Docker image to use (e.g. `pgvector/pgvector:pg17`,
+    /// `timescale/timescaledb:latest-pg17`). Defaults to
+    /// `postgres:17-alpine` when omitted.
+    #[serde(default)]
+    postgres_image: Option<String>,
+    /// Extensions to `CREATE EXTENSION IF NOT EXISTS` on main right after
+    /// boot. Example: `["vector", "pg_trgm"]`.
+    #[serde(default)]
+    postgres_extensions: Option<Vec<String>>,
+    /// Apply CoW-friendly tuning. Defaults to true server-side when omitted.
+    #[serde(default)]
+    optimize_for_branching: Option<bool>,
 }
 
 /// PATCH /api/projects/:p — partial update of project settings. Every field
@@ -138,6 +159,12 @@ struct UpdateProjectBody {
     postgres_password: Option<String>,
     #[serde(default)]
     postgres_database: Option<String>,
+    #[serde(default)]
+    postgres_image: Option<String>,
+    #[serde(default)]
+    postgres_extensions: Option<Vec<String>>,
+    #[serde(default)]
+    optimize_for_branching: Option<bool>,
 }
 
 #[derive(Deserialize)]
@@ -145,6 +172,10 @@ struct CreateBranchBody {
     name: String,
     #[serde(default)]
     source: Option<String>,
+    /// Skip the automatic VACUUM (FREEZE, ANALYZE) on the source branch
+    /// before snapshotting. Default `false` (the freeze runs by default).
+    #[serde(default)]
+    no_freeze: bool,
 }
 
 #[derive(Deserialize)]
@@ -203,6 +234,9 @@ async fn create_project(
         postgres_user: body.postgres_user,
         postgres_password: body.postgres_password,
         postgres_database: body.postgres_database,
+        postgres_image: body.postgres_image,
+        postgres_extensions: body.postgres_extensions,
+        optimize_for_branching: body.optimize_for_branching,
     };
     let mut cfg = Config::new_with(body.name.clone(), overrides);
     cfg.source = Some(config::project_config_path(&body.name));
@@ -219,7 +253,21 @@ async fn create_project(
     let op = PostgresOperator::new();
     let main_port = cfg.branches[0].port;
     let main_start_error = match op.start_or_create(&cfg, main_port, "main").await {
-        Ok(()) => None,
+        Ok(()) => {
+            // Apply CREATE EXTENSION declarations after main is up. Errors
+            // here are logged (not fatal) — a misconfigured extension list
+            // shouldn't block the project's creation flow.
+            if let Err(e) =
+                crate::database_operator::apply_extensions(&cfg, "main").await
+            {
+                tracing::warn!(
+                    "Project '{}' main started but extensions failed: {}",
+                    body.name,
+                    e
+                );
+            }
+            None
+        }
         Err(e) => {
             tracing::warn!("Project '{}' registered but main failed to start: {}", body.name, e);
             Some(e.to_string())
@@ -290,6 +338,35 @@ async fn update_project(
     if let Some(d) = body.postgres_database {
         cfg.postgres_config.database = Some(d);
     }
+    if let Some(img) = body.postgres_image {
+        if img != cfg.postgres_config.image {
+            warnings.push(format!(
+                "Postgres image changed from '{}' to '{}'. Existing data is only safe if the new image is binary-compatible (same major version). Stop and re-create branches if unsure.",
+                cfg.postgres_config.image, img
+            ));
+            cfg.postgres_config.image = img;
+        }
+    }
+    if let Some(exts) = body.postgres_extensions {
+        cfg.postgres_config.extensions = exts;
+        warnings.push(
+            "Extensions list updated. They'll be created on the next `init-postgres` / branch start; existing branches are untouched."
+                .into(),
+        );
+    }
+    if let Some(opt) = body.optimize_for_branching {
+        if opt != cfg.postgres_config.optimize_for_branching {
+            cfg.postgres_config.optimize_for_branching = opt;
+            warnings.push(
+                if opt {
+                    "CoW tuning enabled: future container starts will run with autovacuum off, sync_commit off, larger WAL window. Existing running containers keep their current flags until restarted."
+                } else {
+                    "CoW tuning disabled: future container starts will use vanilla Postgres defaults (durable but more disk churn between branches). Existing running containers keep their current flags until restarted."
+                }
+                .into(),
+            );
+        }
+    }
 
     cfg.save_config()?;
     let registry = Registry::load_or_create()?;
@@ -317,6 +394,53 @@ async fn defaults() -> Json<Defaults> {
         postgres_password: pg.password,
         postgres_database: pg.database,
     })
+}
+
+/// Machine-scoped settings (not per-project). Currently just the container
+/// runtime backend.
+#[derive(Serialize)]
+struct SettingsResponse {
+    /// The backend persisted in the registry — what the UI toggle edits.
+    runtime: String,
+    /// The backend actually in effect right now (after env override).
+    effective_runtime: String,
+    /// True when `DBRANCH_RUNTIME` is set, in which case the toggle is
+    /// advisory until the env var is unset.
+    env_override: bool,
+}
+
+fn settings_response() -> Result<SettingsResponse, AppError> {
+    let registry = Registry::load()?;
+    Ok(SettingsResponse {
+        runtime: registry.runtime.bin().to_string(),
+        effective_runtime: Runtime::resolve().bin().to_string(),
+        env_override: Runtime::env_override(),
+    })
+}
+
+async fn get_settings() -> ApiResult<Json<SettingsResponse>> {
+    Ok(Json(settings_response()?))
+}
+
+#[derive(Deserialize)]
+struct UpdateSettingsBody {
+    #[serde(default)]
+    runtime: Option<String>,
+}
+
+async fn update_settings(
+    Json(body): Json<UpdateSettingsBody>,
+) -> ApiResult<Json<SettingsResponse>> {
+    if let Some(label) = body.runtime {
+        let rt = Runtime::from_label(&label).ok_or_else(|| AppError::Config {
+            message: format!("unknown runtime '{}' (expected docker|container)", label),
+        })?;
+        let mut registry = Registry::load()?;
+        registry.runtime = rt;
+        registry.save()?;
+        info!("Container runtime set to '{}'", rt.bin());
+    }
+    Ok(Json(settings_response()?))
 }
 
 #[derive(Deserialize)]
@@ -358,12 +482,14 @@ async fn branch_logs(
     let container = format!("{}_{}", cfg.name, branch);
     let tail = q.tail.unwrap_or(500).min(MAX_LOG_LINES);
 
-    let out = tokio::process::Command::new("docker")
-        .args(["logs", "--tail", &tail.to_string(), &container])
+    let runtime = crate::runtime::Runtime::resolve();
+    let out = runtime
+        .command()
+        .args(runtime.logs_args(&container, tail))
         .output()
         .await
         .map_err(|e| AppError::Docker {
-            message: format!("Failed to run docker logs for {}: {}", container, e),
+            message: format!("Failed to run logs for {}: {}", container, e),
         })?;
 
     // Postgres writes most of its output to stderr by convention; concatenate
@@ -484,6 +610,16 @@ async fn create_branch(
         return Err(AppError::BranchNotFound { name: source.into() }.into());
     }
 
+    // Pre-snapshot VACUUM (FREEZE, ANALYZE) on the source branch. Keeps
+    // hint bits already set in the source so SELECTs on the new branch
+    // don't dirty pages on first read. Skipped silently if the source
+    // container isn't running.
+    if !body.no_freeze {
+        if let Err(e) = crate::database_operator::vacuum_freeze_branch(&cfg, source).await {
+            tracing::info!("VACUUM (FREEZE, ANALYZE) on '{}' skipped: {}", source, e);
+        }
+    }
+
     let src_path = std::path::Path::new(&cfg.mount_point)
         .join(&cfg.name)
         .join(source)
@@ -494,6 +630,15 @@ async fn create_branch(
         .join("data");
 
     crate::snapshot::snapshot(&src_path, &dest_path)?;
+
+    // Also snapshot the source's external WAL dir so the new branch's
+    // container can recover. The pg_wal symlink inside dest_path/pgdata
+    // (cloned from the source) will point at the in-container WAL mount.
+    let src_wal = crate::config::wal_dir_for(&cfg.name, source);
+    if src_wal.exists() {
+        let dest_wal = crate::config::wal_dir_for(&cfg.name, &body.name);
+        crate::snapshot::snapshot(&src_wal, &dest_wal)?;
+    }
 
     let port = cfg.get_valid_port().ok_or(AppError::NoPortAvailable {
         min: cfg.port_min,
@@ -737,6 +882,9 @@ async fn build_project_summary(name: &str, registry: &Registry) -> Result<Projec
         api_port: cfg.api_port,
         proxy_url,
         proxy_routes_to,
+        postgres_image: pg.image.clone(),
+        postgres_extensions: pg.extensions.clone(),
+        optimize_for_branching: pg.optimize_for_branching,
     })
 }
 

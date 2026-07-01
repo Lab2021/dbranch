@@ -82,6 +82,10 @@ body {
   padding: 16px !important;
   text-align: center;
 }
+
+/* Generic display utility used by the image-picker custom input and
+ * anywhere else we toggle visibility imperatively from JS. */
+.hidden { display: none !important; }
 .page-error {
   background: color-mix(in srgb, var(--danger) 18%, var(--panel));
   border: 1px solid var(--danger);
@@ -210,6 +214,34 @@ code { font-family: var(--mono); }
 .form .field-row { display: flex; gap: 12px; }
 .form .field-row .field { flex: 1; }
 .form .hint { font-size: 11px; color: var(--muted); margin-top: 4px; line-height: 1.4; }
+
+/* Machine-scoped settings bar on the home page (e.g. container runtime). */
+.machine-settings { margin-bottom: var(--pad); display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
+.machine-settings:empty { display: none; }
+.runtime-field { display: flex; align-items: center; gap: 8px; color: var(--muted); font-size: 13px; }
+.runtime-field select {
+  background: var(--panel-2);
+  color: var(--text);
+  border: 1px solid var(--border);
+  border-radius: var(--radius-sm);
+  padding: 6px 9px;
+  font-family: inherit;
+  font-size: 13px;
+}
+.runtime-field select:focus { outline: 1px solid var(--accent); border-color: var(--accent); }
+/* Checkbox-with-inline-label: used by the "Optimize for branching" toggle.
+ * Inline-flex puts the check-mark next to the label, not above it. */
+.form .field .check-label {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  cursor: pointer;
+  color: var(--text);
+}
+.form .field .check-label input[type="checkbox"] {
+  width: auto;
+  margin: 0;
+}
 .form-actions { display: flex; justify-content: flex-end; gap: 8px; margin-top: var(--pad-lg); }
 .form-sep { border: none; border-top: 1px solid var(--border); margin: 20px auto; max-width: 640px; }
 .danger-zone { border-color: color-mix(in srgb, var(--danger) 30%, var(--border)); }

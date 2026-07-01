@@ -27,7 +27,11 @@ day-to-day exploration. Both expose the same operations.
 
 ## Prerequisites
 
-- **Docker** (or Docker Desktop) running.
+- A **container runtime**:
+  - **Docker** (or Docker Desktop) running — the default, works on any platform; **or**
+  - **Apple's [`container`](https://github.com/apple/container)** — native on
+    macOS 26 + Apple Silicon. Run `container system start` first, then select it
+    (see [container runtime](#container-runtime)).
 - **Rust 1.80+** if you're building from source.
 - A reflink-capable filesystem for true CoW efficiency: APFS (macOS),
   BTRFS / XFS / ext4-with-CoW (Linux). Without that, branches still work
@@ -193,6 +197,60 @@ GET    /api/projects/:p/resources               # per-running-branch docker stat
 
 ---
 
+## Performance: CoW efficiency
+
+CoW snapshots only stay efficient as long as Postgres doesn't keep
+**rewriting the same pages**. Three offenders:
+
+| Behavior | What it does to CoW |
+|---|---|
+| **WAL recycling** | Postgres reuses 16 MB WAL segments by renaming + overwriting. Every rotation breaks extent sharing inside `pg_wal/`. |
+| **Hint bits + autovacuum** | A bare `SELECT` after first commit dirties heap pages writing visibility hints. Autovacuum periodically rewrites tuples for the same reason. |
+| **Aggressive checkpointing** | Default `checkpoint_timeout=5min` + `max_wal_size=1GB` produces frequent flush storms that rewrite dirty buffers. |
+
+dBranch ships with **branching-aware tuning enabled by default** — every
+container created by `dbranch` (CLI or Web UI) runs with:
+
+```
+autovacuum         = off
+synchronous_commit = off
+max_wal_size       = 4GB
+checkpoint_timeout = 30min
+shared_buffers     = 256MB
+```
+
+Plus, before any `dbranch create <branch>`, the source branch is given a
+quick `VACUUM (FREEZE, ANALYZE)` so its tuples ship to the snapshot with
+their hint bits already set — `SELECT`-only workloads on the new branch
+won't dirty pages.
+
+The result: a fresh branch off `main` typically diverges only on actual
+writes, not on reads or background vacuum churn.
+
+### Trade-offs
+
+**This tuning is wrong for production.** With `synchronous_commit=off`
+plus no autovacuum, you trade durability and table hygiene for CoW
+sharing. Branches in dBranch are **ephemeral dev playgrounds** — host
+crash means data loss is expected. Don't enable this on a real database.
+
+### Opting out
+
+If you want vanilla Postgres durability for a project — for instance, to
+benchmark CoW gains, or to use a branch as a longer-lived staging copy:
+
+- **Web UI**: uncheck **"Optimize for branching"** when creating a project,
+  or toggle it later in **Settings**.
+- **CLI / API**: set `optimize_for_branching: false` in the project config
+  JSON (`~/.config/dbranch/projects/<name>.json`) or via
+  `PATCH /api/projects/:p {"optimize_for_branching": false}`.
+- **Skip the pre-branch vacuum**: pass `--no-freeze` to `dbranch create`,
+  or send `{"no_freeze": true}` to `POST /api/projects/:p/branches`.
+
+Power users can also append arbitrary `-c key=value` pairs via the
+`extra_options` array in the project config (e.g. raise `work_mem`,
+turn on `log_min_duration_statement`).
+
 ## Configuration
 
 State lives under `~/.config/dbranch/`:
@@ -217,11 +275,42 @@ automatically and replaced by a small `{project: "..."}` pointer.
 | `DBRANCH_PROJECT`  | (registry default)       | Project to address when `--project` isn't passed.                                                      |
 | `DBRANCH_DATA`     | `$HOME/dbranch`          | Default mount-point suggested for new projects (point at a CoW volume for real reflinks).              |
 | `DBRANCH_CONFIG`   | `./dbranch.config.json`  | Legacy single-config path. Read by the migration shim.                                                 |
+| `DBRANCH_RUNTIME`  | `docker`                 | Container backend: `docker` or `container`. Overrides the persisted setting (see below).               |
 | `DBRANCH_LOG`      | `info`                   | Log filter (same syntax as `RUST_LOG`, e.g. `dbranch=debug,info`). Falls back to `RUST_LOG` if unset.  |
 
 ```bash
 DBRANCH_HOME=/tmp/dbranch-sandbox DBRANCH_LOG=debug dbranch start
 ```
+
+### Container runtime
+
+dBranch drives either the **`docker`** CLI (default, any platform) or Apple's
+**[`container`](https://github.com/apple/container)** CLI (native on macOS 26 +
+Apple Silicon). The choice is **machine-scoped** (not per-project), resolved in
+this order:
+
+1. the `DBRANCH_RUNTIME` env var (`docker` | `container`), if set;
+2. the value persisted in `~/.config/dbranch/registry.json` (`"runtime"`);
+3. `docker` by default.
+
+Set it persistently from the Web UI toggle on the home page, or by editing the
+registry. To use Apple's runtime, install it and start its service first:
+
+```bash
+container system start
+DBRANCH_RUNTIME=container dbranch start
+```
+
+> Switch runtimes only when no branches are running — containers created under
+> one backend are invisible to the other and would be left orphaned.
+
+**Behavioural notes for Apple `container`** (its bind mounts use virtiofs):
+- The one-shot `alpine chown` ownership fix is skipped — virtiofs already maps
+  files to the host user and forbids an in-VM `chown`.
+- The external-WAL optimization is **disabled**; `pg_wal` stays inside `PGDATA`
+  (virtiofs forbids `initdb` from `chmod`-ing a bind-mount root). Branches still
+  clone correctly — `pg_wal` rides along in the data-dir snapshot — but expect
+  slightly less CoW sharing than on Docker. The Docker backend is unchanged.
 
 ---
 

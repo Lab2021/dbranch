@@ -5,6 +5,7 @@ use crate::snapshot;
 use crate::{
     config::{Branch, Config, Registry},
     database_operator::{DatabaseOperator, PostgresOperator},
+    runtime::Runtime,
 };
 use std::fs;
 use chrono::{DateTime, Utc};
@@ -161,6 +162,21 @@ pub struct InitArgs {
 
     #[arg(short, long, default_value = "5432")]
     pub port: u16,
+
+    /// Docker image to use for this project. Examples:
+    ///   postgres:17-alpine            (default, smallest)
+    ///   postgres:17                   (full)
+    ///   pgvector/pgvector:pg17        (with pgvector preinstalled)
+    ///   timescale/timescaledb:latest-pg17
+    #[arg(long)]
+    pub image: Option<String>,
+
+    /// Extensions to CREATE EXTENSION IF NOT EXISTS on main after boot.
+    /// Repeat the flag for multiple, e.g. `--ext vector --ext pg_trgm`.
+    /// The chosen image must ship the extension's files; pair `vector`
+    /// with `--image pgvector/pgvector:pg17`.
+    #[arg(long = "ext")]
+    pub extensions: Vec<String>,
 }
 
 #[derive(Args, Debug)]
@@ -169,6 +185,13 @@ pub struct CreateArgs {
 
     #[arg(short, long)]
     pub source: Option<String>,
+
+    /// Skip the automatic VACUUM (FREEZE, ANALYZE) on the source branch
+    /// before snapshotting. The vacuum costs a few seconds but lets CoW
+    /// sharing survive `SELECT` queries on the new branch — disable only
+    /// if the source DB is huge and you're OK with hint-bit page churn.
+    #[arg(long, default_value_t = false)]
+    pub no_freeze: bool,
 }
 
 #[derive(Args, Debug)]
@@ -213,12 +236,24 @@ impl CliHandler {
             Commands::List => self.list_projects().await,
             Commands::Init(args) => {
                 info!("Initializing dBranch instance: {}", args.name);
-                debug!("Init args: name={}, port={}", args.name, args.port);
+                debug!(
+                    "Init args: name={}, port={}, image={:?}, extensions={:?}",
+                    args.name, args.port, args.image, args.extensions
+                );
 
                 crate::config::validate_name(&args.name)?;
 
                 // New project = new config in the registry-managed location.
-                let mut cfg = Config::new(args.name.clone());
+                let overrides = crate::config::ConfigOverrides {
+                    postgres_image: args.image.clone(),
+                    postgres_extensions: if args.extensions.is_empty() {
+                        None
+                    } else {
+                        Some(args.extensions.clone())
+                    },
+                    ..Default::default()
+                };
+                let mut cfg = Config::new_with(args.name.clone(), overrides);
                 cfg.source = Some(crate::config::project_config_path(&args.name));
                 cfg.save_config()?;
 
@@ -238,14 +273,24 @@ impl CliHandler {
             Commands::InitPostgres => {
                 info!("Initializing standalone PostgreSQL database");
 
-                let port = self
-                    .state
-                    .config
-                    .get_valid_port()
-                    .ok_or(AppError::NoPortAvailable {
-                        min: self.state.config.port_min,
-                        max: self.state.config.port_max,
-                    })?;
+                // `init` already allocated a port for main when the project
+                // was first registered. Reusing it keeps the JSON-on-disk and
+                // the running container in sync (otherwise subsequent calls
+                // to `get_valid_port` see main's saved port as free and a
+                // sibling branch ends up colliding on it).
+                let port = match self.state.config.branches.iter().find(|b| b.name == "main") {
+                    Some(b) => b.port,
+                    None => {
+                        let p = self.state.config.get_valid_port().ok_or(
+                            AppError::NoPortAvailable {
+                                min: self.state.config.port_min,
+                                max: self.state.config.port_max,
+                            },
+                        )?;
+                        self.state.config.create_branch("main".to_string(), p)?;
+                        p
+                    }
+                };
 
                 self.create_postgres(None, port).await?;
 
@@ -255,15 +300,40 @@ impl CliHandler {
             Commands::Create(args) => {
                 info!("Creating new branch project: {}", args.name);
                 crate::config::validate_name(&args.name)?;
-                if let Some(ref source) = args.source {
-                    debug!("Creating from source: {}", source);
-                }
 
                 let project_name = &self.state.config.name;
+                let source_branch = args.source.as_deref().unwrap_or("main");
+                if !self
+                    .state
+                    .config
+                    .branches
+                    .iter()
+                    .any(|b| b.name == source_branch)
+                {
+                    return Err(AppError::BranchNotFound {
+                        name: source_branch.into(),
+                    });
+                }
+                debug!("Creating from source: {}", source_branch);
+
+                // Pre-snapshot vacuum so CoW sharing survives `SELECT`-only
+                // workloads on the new branch (hint bits aren't rewritten).
+                // Opt-out via --no-freeze for huge / slow databases.
+                if !args.no_freeze {
+                    if let Err(e) = crate::database_operator::vacuum_freeze_branch(
+                        &self.state.config,
+                        source_branch,
+                    )
+                    .await
+                    {
+                        info!("VACUUM (FREEZE, ANALYZE) on '{}' skipped: {}", source_branch, e);
+                    }
+                }
 
                 let src_path = Path::new(&self.state.config.mount_point)
                     .join(project_name)
-                    .join("main/data");
+                    .join(source_branch)
+                    .join("data");
 
                 let dest_path = Path::new(&self.state.config.mount_point)
                     .join(project_name)
@@ -273,6 +343,19 @@ impl CliHandler {
                 info!("Copying data from {:?} to {:?}", src_path, dest_path);
 
                 snapshot::snapshot(&src_path, &dest_path)?;
+
+                // Also snapshot the source's external WAL dir (if it exists).
+                // The branch's container will follow its pg_wal symlink to
+                // the in-container WAL bind-mount, which only resolves to
+                // useful bytes if those WAL files were copied here.
+                let src_wal =
+                    crate::config::wal_dir_for(project_name, source_branch);
+                if src_wal.exists() {
+                    let dest_wal =
+                        crate::config::wal_dir_for(project_name, &args.name);
+                    debug!("Copying WAL from {:?} to {:?}", src_wal, dest_wal);
+                    snapshot::snapshot(&src_wal, &dest_wal)?;
+                }
 
                 let valid_port =
                     self.state
@@ -430,13 +513,14 @@ impl CliHandler {
         let db = cfg.postgres_config.database.as_deref().unwrap_or("dbranch");
 
         info!("Opening psql against branch '{}' (container {})", branch, container);
-        let status = std::process::Command::new("docker")
+        let status = Runtime::resolve()
+            .command_blocking()
             .args([
                 "exec", "-it", &container, "psql", "-U", &cfg.postgres_config.user, "-d", db,
             ])
             .status()
             .map_err(|e| AppError::Docker {
-                message: format!("Failed to spawn docker exec for psql: {}", e),
+                message: format!("Failed to spawn exec for psql: {}", e),
             })?;
 
         if !status.success() {
@@ -483,12 +567,14 @@ impl CliHandler {
             return Err(AppError::BranchNotFound { name: branch });
         }
         let container = format!("{}_{}", cfg.name, branch);
-        let out = tokio::process::Command::new("docker")
-            .args(["logs", "--tail", &args.tail.to_string(), &container])
+        let runtime = Runtime::resolve();
+        let out = runtime
+            .command()
+            .args(runtime.logs_args(&container, args.tail))
             .output()
             .await
             .map_err(|e| AppError::Docker {
-                message: format!("Failed to run docker logs for {}: {}", container, e),
+                message: format!("Failed to run logs for {}: {}", container, e),
             })?;
         // Postgres writes to stderr by default; stream both back to ours.
         print!("{}", String::from_utf8_lossy(&out.stdout));
@@ -845,6 +931,18 @@ impl CliHandler {
             .start_or_create(&self.state.config, valid_port, db_name)
             .await?;
         info!("PostgreSQL database is up");
+
+        // Apply CREATE EXTENSION declarations once the container is ready.
+        // Only on the project's main — branches inherit extensions via the
+        // data-dir snapshot. Errors here are logged (not fatal) so a missing
+        // extension in the chosen image doesn't break the create flow.
+        if db_name == "main" {
+            if let Err(e) =
+                crate::database_operator::apply_extensions(&self.state.config, "main").await
+            {
+                tracing::warn!("Failed to apply extensions: {}", e);
+            }
+        }
         Ok(())
     }
 }

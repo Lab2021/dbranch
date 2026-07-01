@@ -23,6 +23,11 @@ pub const ENV_DBRANCH_HOME: &str = "DBRANCH_HOME";
 /// commands without an explicit `--project` flag.
 pub const ENV_DBRANCH_PROJECT: &str = "DBRANCH_PROJECT";
 
+/// Environment variable used to override the container runtime backend
+/// (`docker` | `container`). Takes precedence over the value persisted in the
+/// registry. See [`crate::runtime::Runtime::resolve`].
+pub const ENV_DBRANCH_RUNTIME: &str = "DBRANCH_RUNTIME";
+
 /// Default file name for the legacy single-project config that lived in `cwd`.
 pub const DEFAULT_CONFIG_FILE_NAME: &str = "dbranch.config.json";
 
@@ -37,6 +42,27 @@ const DEFAULT_PORT_MAX: u16 = 7999;
 const DEFAULT_API_PORT: u16 = 8000;
 const DEFAULT_PROXY_PORT: u16 = 5432;
 const DEFAULT_PROJECT_NAME: &str = "my_project";
+
+/// Where to place a branch's `pg_wal` directory on the host so it lives
+/// OUTSIDE the CoW data dir. Postgres recycles 16 MB WAL segments by
+/// renaming + overwriting them — every rotation breaks extent sharing
+/// inside `pg_wal/` if it stays in PGDATA. Pulling it out of the snapshot
+/// tree is the single biggest CoW win documented in the plan.
+///
+/// Lives at `<dbranch_home>/wal/<project>/<branch>/`. Override the root
+/// via the `DBRANCH_WAL_DIR` env var (useful for pointing at tmpfs on
+/// Linux: `DBRANCH_WAL_DIR=/run/dbranch-wal`).
+pub fn wal_dir_for(project: &str, branch: &str) -> PathBuf {
+    let root = std::env::var("DBRANCH_WAL_DIR")
+        .map(PathBuf::from)
+        .unwrap_or_else(|_| dbranch_home().join("wal"));
+    root.join(project).join(branch)
+}
+
+/// Path inside the container where the host's WAL dir is bind-mounted.
+/// initdb's `--waldir` and the branch symlink both target this path so a
+/// single mount point works for both code paths.
+pub const CONTAINER_WAL_DIR: &str = "/var/lib/postgresql/wal";
 
 /// Suggested default mount point for branch data.
 ///
@@ -188,7 +214,43 @@ pub struct PostgresConfig {
     pub user: String,
     pub password: String,
     pub database: Option<String>,
+
+    /// Container image. Default is the official Postgres 17 alpine build.
+    /// Swap for `pgvector/pgvector:pg17`, `timescale/timescaledb:latest-pg17`,
+    /// `paradedb/paradedb:latest`, or any custom image you can `docker pull`.
+    /// Changing this after data already exists is safe only when the new
+    /// image is binary-compatible with the data dir (e.g. same major
+    /// version, just a different bundle of extensions).
+    #[serde(default = "default_image")]
+    pub image: String,
+
+    /// Extensions to `CREATE EXTENSION IF NOT EXISTS` on the project's main
+    /// database right after `init-postgres`. Branches inherit them via
+    /// the data-dir snapshot. Examples: `vector`, `pg_trgm`, `hstore`,
+    /// `postgis`, `pgcrypto`. The image must ship the extension's `.so`/`.sql`;
+    /// pair `vector` with `pgvector/pgvector:*`, `postgis` with `postgis/postgis:*`.
+    #[serde(default)]
+    pub extensions: Vec<String>,
+
+    /// Apply CoW-friendly tuning (autovacuum off, sync_commit off, larger
+    /// WAL window, etc.) when launching containers. Default `true` because
+    /// branches are ephemeral and CoW efficiency is the point of this tool.
+    /// Set to `false` to get vanilla Postgres defaults (durable but
+    /// dramatically more disk churn between branches).
+    #[serde(default = "default_true")]
+    pub optimize_for_branching: bool,
+
+    /// Escape hatch: extra `-c key=value` flags appended after the built-in
+    /// tuning. Use to override one of the defaults, or to add settings we
+    /// don't expose explicitly (e.g. `work_mem`, `log_min_duration_statement`).
+    #[serde(default)]
+    pub extra_options: Vec<(String, String)>,
 }
+
+pub const DEFAULT_POSTGRES_IMAGE: &str = "postgres:17-alpine";
+
+fn default_image() -> String { DEFAULT_POSTGRES_IMAGE.to_string() }
+fn default_true() -> bool { true }
 
 impl Default for PostgresConfig {
     fn default() -> Self {
@@ -196,8 +258,52 @@ impl Default for PostgresConfig {
             user: "dbranch_user".into(),
             password: "dbranch_password".into(),
             database: None,
+            image: DEFAULT_POSTGRES_IMAGE.into(),
+            extensions: Vec::new(),
+            optimize_for_branching: true,
+            extra_options: Vec::new(),
         }
     }
+}
+
+/// Built-in tuning flags. Optimised for **ephemeral dev branches**:
+/// - `autovacuum=off` — vacuum dirties hint bits on read; ephemeral branches
+///   don't need the background cleanup. Big CoW-sharing win.
+/// - `synchronous_commit=off` — commits return before WAL hits disk. Loses
+///   a few committed txns on host crash; fine for a dev playground.
+/// - `max_wal_size=4GB` + `checkpoint_timeout=30min` — fewer forced
+///   checkpoints means fewer page flushes that break CoW sharing.
+/// - `shared_buffers=256MB` — sweet spot for small dev DBs; reduces
+///   checkpoint pressure vs the 128MB default.
+///
+/// Audit this list against the Postgres docs when bumping the image tag.
+pub const COW_TUNING_FLAGS: &[(&str, &str)] = &[
+    ("autovacuum", "off"),
+    ("synchronous_commit", "off"),
+    ("max_wal_size", "4GB"),
+    ("checkpoint_timeout", "30min"),
+    ("shared_buffers", "256MB"),
+];
+
+/// Assembles the `-c key=value …` args to append to the postgres command line
+/// inside the container, given the project's PostgresConfig.
+///
+/// Returns an empty Vec if no tuning is desired (optimize=false AND no extras).
+pub fn build_postgres_cli_args(pg: &PostgresConfig) -> Vec<String> {
+    let mut out: Vec<String> = Vec::new();
+    let push = |out: &mut Vec<String>, k: &str, v: &str| {
+        out.push("-c".into());
+        out.push(format!("{}={}", k, v));
+    };
+    if pg.optimize_for_branching {
+        for (k, v) in COW_TUNING_FLAGS {
+            push(&mut out, k, v);
+        }
+    }
+    for (k, v) in &pg.extra_options {
+        push(&mut out, k, v);
+    }
+    out
 }
 
 /// Overrides for [`Config::new_with`]. All fields are optional and fall back
@@ -208,6 +314,9 @@ pub struct ConfigOverrides {
     pub postgres_user: Option<String>,
     pub postgres_password: Option<String>,
     pub postgres_database: Option<String>,
+    pub postgres_image: Option<String>,
+    pub postgres_extensions: Option<Vec<String>>,
+    pub optimize_for_branching: Option<bool>,
 }
 
 impl Config {
@@ -227,6 +336,15 @@ impl Config {
         }
         if let Some(d) = overrides.postgres_database {
             pg.database = Some(d);
+        }
+        if let Some(img) = overrides.postgres_image {
+            pg.image = img;
+        }
+        if let Some(exts) = overrides.postgres_extensions {
+            pg.extensions = exts;
+        }
+        if let Some(opt) = overrides.optimize_for_branching {
+            pg.optimize_for_branching = opt;
         }
         Config {
             name,
@@ -426,6 +544,11 @@ pub struct Registry {
     pub default: Option<String>,
     /// Known project names. Each maps to `<dbranch_home>/projects/<name>.json`.
     pub projects: Vec<String>,
+    /// Container runtime backend for this machine (`docker` | `container`).
+    /// Machine-scoped, not per-project. Overridden by the `DBRANCH_RUNTIME`
+    /// env var. See [`crate::runtime::Runtime::resolve`].
+    #[serde(default)]
+    pub runtime: crate::runtime::Runtime,
 }
 
 /// Tiny pointer file written into the legacy `dbranch.config.json` location
@@ -820,6 +943,89 @@ mod tests {
             "expected port >= 45202 (skipping used 45200 & 45201), got {}",
             port
         );
+    }
+
+    #[test]
+    fn postgres_config_default_optimizes_for_branching() {
+        let pg = PostgresConfig::default();
+        assert!(pg.optimize_for_branching);
+        assert!(pg.extra_options.is_empty());
+    }
+
+    #[test]
+    fn build_cli_args_emits_dash_c_pairs_when_optimizing() {
+        let pg = PostgresConfig::default();
+        let args = build_postgres_cli_args(&pg);
+        // Even number of elements (-c then key=value pairs).
+        assert!(args.len() >= 2);
+        assert_eq!(args.len() % 2, 0);
+        // Every other element should be "-c".
+        for chunk in args.chunks(2) {
+            assert_eq!(chunk[0], "-c");
+            assert!(chunk[1].contains('='));
+        }
+        // Spot-check that autovacuum=off made it.
+        assert!(args.iter().any(|a| a == "autovacuum=off"));
+    }
+
+    #[test]
+    fn build_cli_args_skips_tuning_when_disabled_but_keeps_extras() {
+        let mut pg = PostgresConfig::default();
+        pg.optimize_for_branching = false;
+        pg.extra_options.push(("work_mem".into(), "64MB".into()));
+        let args = build_postgres_cli_args(&pg);
+        assert_eq!(args, vec!["-c".to_string(), "work_mem=64MB".to_string()]);
+    }
+
+    #[test]
+    fn build_cli_args_appends_extras_after_built_ins() {
+        let mut pg = PostgresConfig::default();
+        pg.extra_options.push(("autovacuum".into(), "on".into())); // override
+        let args = build_postgres_cli_args(&pg);
+        // The override should come AFTER the built-in autovacuum=off, so
+        // postgres takes the LAST -c value (rightmost wins on the command line).
+        let positions: Vec<usize> = args
+            .iter()
+            .enumerate()
+            .filter_map(|(i, s)| if s.starts_with("autovacuum=") { Some(i) } else { None })
+            .collect();
+        assert_eq!(positions.len(), 2);
+        assert_eq!(args[positions[0]], "autovacuum=off");
+        assert_eq!(args[positions[1]], "autovacuum=on");
+    }
+
+    #[test]
+    fn postgres_config_serde_back_compat_without_new_fields() {
+        // A JSON written by an older build (no optimize_for_branching,
+        // extra_options, image, or extensions) must still deserialize
+        // cleanly with defaults.
+        let json = r#"{"user":"u","password":"p","database":null}"#;
+        let pg: PostgresConfig = serde_json::from_str(json).unwrap();
+        assert!(pg.optimize_for_branching);
+        assert!(pg.extra_options.is_empty());
+        assert_eq!(pg.image, DEFAULT_POSTGRES_IMAGE);
+        assert!(pg.extensions.is_empty());
+    }
+
+    #[test]
+    fn postgres_config_default_image_and_no_extensions() {
+        let pg = PostgresConfig::default();
+        assert_eq!(pg.image, "postgres:17-alpine");
+        assert!(pg.extensions.is_empty());
+    }
+
+    #[test]
+    fn config_new_with_overrides_image_and_extensions() {
+        let cfg = Config::new_with(
+            "x".into(),
+            ConfigOverrides {
+                postgres_image: Some("pgvector/pgvector:pg17".into()),
+                postgres_extensions: Some(vec!["vector".into(), "pg_trgm".into()]),
+                ..Default::default()
+            },
+        );
+        assert_eq!(cfg.postgres_config.image, "pgvector/pgvector:pg17");
+        assert_eq!(cfg.postgres_config.extensions, vec!["vector", "pg_trgm"]);
     }
 
     #[test]
